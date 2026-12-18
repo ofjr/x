@@ -19,10 +19,14 @@ PREFIX = '$'
 CONTROL_CHANNEL_ID = '0'
 DELETE_COMMANDS = True
 TEMP_TTL_MS = 5000
-REPLY_DELAY_MS = 0
+REPLY_DELAY_MS = 450
+REPLY_JITTER_MS = 350
 SLOW_DELAY_MS = 4000
 SLOWCRASH_DELAY_MS = 5000
+REACT_MIN_MS = 350
+REACT_MAX_MS = 650
 REDIS_URL = os.environ.get('REDIS_URL', '').strip()
+PROXY_URL = os.environ.get('PROXY_URL', '').strip()
 PHRASES_KEY = 'swarm_l_pool'
 
 MENU = """```
@@ -75,7 +79,19 @@ redis_client: Optional[aioredis.Redis] = None
 redis_ready: bool = False
 _redis_initialized: bool = False
 
-client = discord.Client()
+
+def _build_client() -> discord.Client:
+    kwargs: dict = {
+        'chunk_guilds_at_startup': False,
+        'max_messages': 200,
+        'member_cache_flags': discord.MemberCacheFlags.none(),
+    }
+    if PROXY_URL:
+        kwargs['proxy'] = PROXY_URL
+    return discord.Client(**kwargs)
+
+
+client = _build_client()
 
 
 def key_of(ch: str, u: str) -> str:
@@ -87,7 +103,12 @@ def log(*args) -> None:
 
 
 async def sleep_ms(ms: float) -> None:
-    await asyncio.sleep(ms / 1000.0)
+    if ms > 0:
+        await asyncio.sleep(ms / 1000.0)
+
+
+async def sleep_jitter(min_ms: float, max_ms: float) -> None:
+    await sleep_ms(random.uniform(min_ms, max_ms))
 
 
 def fmt_num(n: float) -> str:
@@ -270,11 +291,18 @@ def append_emojis(mapping: dict[str, list[str]], key: str, resolved: list[str]) 
 
 
 # ---------- send wrappers ----------
+def _is_captcha_error(err: Exception) -> bool:
+    name = type(err).__name__.lower()
+    if 'captcha' in name:
+        return True
+    return 'captcha' in str(err).lower()
+
+
 def _extract_retry_after(err: discord.HTTPException) -> float:
     retry = getattr(err, 'retry_after', None)
     if retry is not None:
         try:
-            return float(retry)
+            return max(1.0, float(retry))
         except Exception:
             pass
     resp = getattr(err, 'response', None)
@@ -282,89 +310,117 @@ def _extract_retry_after(err: discord.HTTPException) -> float:
         hdr = resp.headers.get('Retry-After') or resp.headers.get('retry-after')
         if hdr:
             try:
-                return float(hdr)
+                return max(1.0, float(hdr))
             except Exception:
                 pass
-    return 2.0
+    return 2.5
 
 
-async def _silent_delete(msg: discord.Message) -> None:
+async def _silent_delete(msg: discord.Message, delay_s: float = 0.0) -> None:
+    if delay_s > 0:
+        await asyncio.sleep(delay_s)
     try:
         await msg.delete()
     except Exception:
         pass
 
 
-async def _delete_after(msg: discord.Message, delay_s: float) -> None:
-    await asyncio.sleep(delay_s)
-    await _silent_delete(msg)
-
-
 async def safe_send(channel, content: str) -> bool:
-    while True:
+    for _ in range(3):
         try:
             await channel.send(content)
             return True
         except discord.HTTPException as err:
             s = err.status
+            if s == 401:
+                log('unauthorized (401) — token invalidated')
+                return False
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting send')
+                return False
             if s == 429:
-                w = _extract_retry_after(err)
+                w = _extract_retry_after(err) + random.uniform(0.3, 0.9)
                 log(f'429 wait {int(w * 1000)}ms')
                 await asyncio.sleep(w)
                 continue
-            if s in (403, 404):
+            if s in (400, 403, 404):
                 log(f'blocked {s}')
                 return False
             log(f'send err: {err}')
             return False
         except Exception as err:
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting send')
+                return False
             log(f'send err: {err}')
             return False
+    return False
 
 
 async def safe_send_temp(channel, content: str, ttl_ms: int = TEMP_TTL_MS) -> bool:
-    while True:
+    for _ in range(3):
         try:
             sent = await channel.send(content)
-            asyncio.create_task(_delete_after(sent, ttl_ms / 1000.0))
+            delay_s = (ttl_ms + random.uniform(150, 750)) / 1000.0
+            asyncio.create_task(_silent_delete(sent, delay_s))
             return True
         except discord.HTTPException as err:
             s = err.status
+            if s == 401:
+                log('unauthorized (401) — token invalidated')
+                return False
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting send')
+                return False
             if s == 429:
-                w = _extract_retry_after(err)
+                w = _extract_retry_after(err) + random.uniform(0.3, 0.9)
                 log(f'429 wait {int(w * 1000)}ms')
                 await asyncio.sleep(w)
                 continue
-            if s in (403, 404):
+            if s in (400, 403, 404):
                 log(f'blocked {s}')
                 return False
             log(f'send err: {err}')
             return False
         except Exception as err:
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting send')
+                return False
             log(f'send err: {err}')
             return False
+    return False
 
 
 async def safe_reply(message: discord.Message, content: str) -> bool:
-    while True:
+    for _ in range(3):
         try:
             await message.reply(content)
             return True
         except discord.HTTPException as err:
             s = err.status
+            if s == 401:
+                log('unauthorized (401) — token invalidated')
+                return False
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting reply')
+                return False
             if s == 429:
-                w = _extract_retry_after(err)
+                w = _extract_retry_after(err) + random.uniform(0.3, 0.9)
                 log(f'429 wait {int(w * 1000)}ms')
                 await asyncio.sleep(w)
                 continue
-            if s in (403, 404):
+            if s in (400, 403, 404):
                 log(f'reply blocked {s}')
                 return False
             log(f'reply err: {err}')
             return False
         except Exception as err:
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting reply')
+                return False
             log(f'reply err: {err}')
             return False
+    return False
 
 
 async def safe_react(
@@ -372,7 +428,7 @@ async def safe_react(
     emoji: str,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    while True:
+    for _ in range(3):
         if should_abort and should_abort():
             return False
         try:
@@ -380,8 +436,14 @@ async def safe_react(
             return True
         except discord.HTTPException as err:
             s = err.status
+            if s == 401:
+                log('unauthorized (401) — token invalidated')
+                return False
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting react')
+                return False
             if s == 429:
-                w = _extract_retry_after(err)
+                w = _extract_retry_after(err) + random.uniform(0.3, 0.9)
                 log(f'429 wait {int(w * 1000)}ms')
                 await asyncio.sleep(w)
                 continue
@@ -391,8 +453,12 @@ async def safe_react(
             log(f'react err: {err}')
             return False
         except Exception as err:
+            if _is_captcha_error(err):
+                log('captcha triggered — aborting react')
+                return False
             log(f'react err: {err}')
             return False
+    return False
 
 
 async def safe_typing(channel) -> bool:
@@ -687,7 +753,7 @@ async def handle_command(message: discord.Message) -> None:
     prefix = f'{ch_id}:'
 
     if DELETE_COMMANDS:
-        asyncio.create_task(_silent_delete(message))
+        asyncio.create_task(_silent_delete(message, random.uniform(0.3, 0.75)))
 
     # ---- menu (permanent) ----
     if cmd in ('m', 'menu', 'help'):
@@ -983,8 +1049,8 @@ async def handle_command(message: discord.Message) -> None:
         async def _heartbeat() -> None:
             try:
                 while not stop_event.is_set():
-                    await safe_send(channel, text)
-                    if stop_event.is_set():
+                    ok = await safe_send(channel, text)
+                    if not ok or stop_event.is_set():
                         break
                     delay = min_s + random.random() * (max_s - min_s)
                     try:
@@ -1016,7 +1082,6 @@ async def handle_command(message: discord.Message) -> None:
         channel = message.channel
         self_id = client.user.id
         max_scan = 1000
-        delay_s = 0.8
 
         await safe_send_temp(channel, '⛧ scanning the vessel…', 3000)
 
@@ -1037,11 +1102,10 @@ async def handle_command(message: discord.Message) -> None:
             scanned += len(batch)
 
             mine = [m for m in batch if m.author.id == self_id]
-            for i in range(0, len(mine), 5):
-                chunk = mine[i:i + 5]
-                await asyncio.gather(*(_silent_delete(m) for m in chunk))
-                deleted += len(chunk)
-                await asyncio.sleep(delay_s)
+            for m in mine:
+                await _silent_delete(m)
+                deleted += 1
+                await asyncio.sleep(random.uniform(1.1, 1.7))
 
             if len(batch) < 100:
                 break
@@ -1260,7 +1324,7 @@ async def handle_command(message: discord.Message) -> None:
 async def _run_slowcrash(message: discord.Message, k: str) -> None:
     try:
         await safe_typing(message.channel)
-        await sleep_ms(SLOWCRASH_DELAY_MS)
+        await sleep_ms(SLOWCRASH_DELAY_MS + random.uniform(0, 500))
 
         if k not in armed_slowcrash:
             log('slowcrash aborted (disarmed during wait)')
@@ -1317,7 +1381,7 @@ async def on_message(message: discord.Message) -> None:
             if parts:
                 name = parts[0].lower()
                 if DELETE_COMMANDS:
-                    asyncio.create_task(_silent_delete(message))
+                    asyncio.create_task(_silent_delete(message, random.uniform(0.3, 0.75)))
                 await handle_disarm(name, message)
                 return
 
@@ -1339,7 +1403,7 @@ async def on_message(message: discord.Message) -> None:
                 if not ok:
                     break
                 if i < len(snapshot) - 1:
-                    await sleep_ms(150)
+                    await sleep_jitter(REACT_MIN_MS, REACT_MAX_MS)
         return
 
     k = key_of(ch_id, str(message.author.id))
@@ -1347,14 +1411,14 @@ async def on_message(message: discord.Message) -> None:
     # dcrash priority, then crash
     if k in armed_slow:
         await safe_typing(message.channel)
-        await sleep_ms(SLOW_DELAY_MS)
+        await sleep_ms(SLOW_DELAY_MS + random.uniform(0, 500))
         if k in armed_slow:
             await safe_reply(message, pick_phrase(armed_slow[k]))
         else:
             log('dcrash aborted (disarmed during 4s wait)')
     elif k in armed:
-        if REPLY_DELAY_MS > 0:
-            await sleep_ms(REPLY_DELAY_MS)
+        if REPLY_DELAY_MS > 0 or REPLY_JITTER_MS > 0:
+            await sleep_ms(REPLY_DELAY_MS + random.uniform(0, REPLY_JITTER_MS))
         if k in armed:
             await safe_reply(message, pick_phrase(armed[k]))
         else:
@@ -1369,8 +1433,8 @@ async def on_message(message: discord.Message) -> None:
     if k in armed_spem:
         still = armed_spem.get(k)
         if still is not None:
-            if REPLY_DELAY_MS > 0:
-                await sleep_ms(REPLY_DELAY_MS)
+            if REPLY_DELAY_MS > 0 or REPLY_JITTER_MS > 0:
+                await sleep_ms(REPLY_DELAY_MS + random.uniform(0, REPLY_JITTER_MS))
             if k in armed_spem:
                 await safe_reply(message, armed_spem[k])
 
@@ -1391,7 +1455,7 @@ async def on_message(message: discord.Message) -> None:
             if not ok:
                 break
             if i < len(snapshot) - 1:
-                await sleep_ms(150)
+                await sleep_jitter(REACT_MIN_MS, REACT_MAX_MS)
 
     # per-target reactions
     initial_t = target_reactions.get(k)
@@ -1410,7 +1474,7 @@ async def on_message(message: discord.Message) -> None:
             if not ok:
                 break
             if i < len(snapshot) - 1:
-                await sleep_ms(150)
+                await sleep_jitter(REACT_MIN_MS, REACT_MAX_MS)
 
 
 # ---------- entry ----------
