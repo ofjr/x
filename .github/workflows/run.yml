@@ -1,0 +1,52 @@
+name: Run Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: bot-runner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt
+
+      - name: Run bot
+        env:
+          TOKEN: ${{ secrets.TOKEN }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: |
+          code=0
+          timeout -s INT 20700 python -u bot.py || code=$?
+          if [ "$code" -ne 124 ] && [ "$code" -ne 0 ]; then
+            echo "Bot exited with error code $code"
+            exit "$code"
+          fi
+
+      - name: Restart workflow
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run run.yml --ref "${{ github.ref_name }}"
